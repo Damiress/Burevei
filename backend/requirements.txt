@@ -1,0 +1,44 @@
+# FastAPI
+fastapi==0.104.1
+uvicorn[standard]==0.24.0
+pydantic[email]==2.5.0
+pydantic-settings==2.1.0
+
+# Database
+sqlalchemy==2.0.23
+alembic==1.12.1
+asyncpg==0.29.0
+psycopg2-binary==2.9.9
+
+# Redis
+redis==5.0.1
+hiredis==2.2.3
+
+# Security
+passlib[bcrypt]==1.7.4
+python-jose[cryptography]==3.3.0
+cryptography==41.0.7
+python-multipart==0.0.6
+
+# Telegram
+telethon==1.33.1
+pyrogram==2.0.106
+
+# HTTP Client
+httpx==0.25.2
+aiohttp==3.9.1
+
+# Background Tasks
+celery==5.3.4
+flower==2.0.1
+
+# Utilities
+python-dotenv==1.0.0
+loguru==0.7.2
+
+# Testing
+pytest==7.4.3
+pytest-asyncio==0.21.1
+pytest-cov==4.1.0
+httpx[http2]==0.25.2
+asynctest==0.13.0
