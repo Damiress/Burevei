@@ -1,30 +1,50 @@
 from datetime import datetime, timedelta
 from typing import Optional, Dict, Any
 from jose import JWTError, jwt
-from passlib.context import CryptContext
+import bcrypt
 from cryptography.fernet import Fernet
 from fastapi import HTTPException, status
 from app.core.config import settings
 from app.core.exceptions import UnauthorizedError
 from loguru import logger
 
-# Password hashing
-pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
-
 # Encryption для чувствительных данных (TDATA, etc)
 cipher_suite = Fernet(settings.ENCRYPTION_KEY.encode())
 
 
 # ============ PASSWORD FUNCTIONS ============
-
 def hash_password(password: str) -> str:
-    """Хэширование пароля"""
-    return pwd_context.hash(password)
-
+    """Хэширование пароля с использованием bcrypt"""
+    logger.info(f"=== HASHING PASSWORD ===")
+    logger.info(f"Password type: {type(password)}")
+    logger.info(f"Password length (chars): {len(password)}")
+    
+    # Bcrypt ограничен 72 байтами
+    password_bytes = password.encode('utf-8')
+    if len(password_bytes) > 72:
+        logger.warning(f"Password truncated from {len(password_bytes)} to 72 bytes")
+        password_bytes = password_bytes[:72]
+    
+    try:
+        salt = bcrypt.gensalt(rounds=12)
+        hashed = bcrypt.hashpw(password_bytes, salt)
+        logger.info(f"Password hashed successfully")
+        return hashed.decode('utf-8')
+    except Exception as e:
+        logger.error(f"Error hashing password: {e}")
+        raise
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
     """Проверка пароля"""
-    return pwd_context.verify(plain_password, hashed_password)
+    plain_bytes = plain_password.encode('utf-8')
+    if len(plain_bytes) > 72:
+        plain_bytes = plain_bytes[:72]
+    
+    try:
+        return bcrypt.checkpw(plain_bytes, hashed_password.encode('utf-8'))
+    except Exception as e:
+        logger.error(f"Error verifying password: {e}")
+        return False
 
 
 # ============ JWT FUNCTIONS ============

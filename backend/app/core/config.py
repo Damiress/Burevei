@@ -22,7 +22,11 @@ class Settings(BaseSettings):
     
     # Database (default для тестов)
     DATABASE_URL: str = "postgresql://postgres:password@localhost:5432/multi_account_db"
-    
+    PROXYMARKET_API_KEY: str | None = None
+
+    PROXYMARKET_API_URL: str = "https://api.dashboard.proxy.market/dev-api"
+    OCTO_BROWSER_API_TOKEN: str | None = None
+
     # Redis (default для тестов)
     REDIS_URL: str = "redis://localhost:6379/0"
     
@@ -67,6 +71,9 @@ class Settings(BaseSettings):
     def whitelisted_ips_list(self) -> List[str]:
         """Получить список IP из строки"""
         return [ip.strip() for ip in self.WHITELISTED_IPS.split(",") if ip.strip()]
+    
+    # Telegram Bot
+    TELEGRAM_BOT_TOKEN: Optional[str] = None
 
 
 # Глобальный экземпляр настроек

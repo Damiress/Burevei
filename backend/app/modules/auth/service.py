@@ -32,6 +32,10 @@ class AuthService:
     async def register_user(self, user_data: UserCreate) -> User:
         """Регистрация нового пользователя"""
         
+        logger.info(f"=== REGISTERING USER ===")
+        logger.info(f"Username: {user_data.username}")
+        logger.info(f"Password from request: {user_data.password[:10]}...")
+        
         # Проверяем, существует ли пользователь
         existing_user = await self._get_user_by_username(user_data.username)
         if existing_user:
@@ -41,6 +45,8 @@ class AuthService:
         if existing_email:
             raise AccountAlreadyExistsError("Email already exists")
         
+        logger.info("About to hash password...")
+        
         # Создаём пользователя
         user = User(
             username=user_data.username,
@@ -48,16 +54,17 @@ class AuthService:
             full_name=user_data.full_name,
             phone=user_data.phone,
             hashed_password=hash_password(user_data.password),
-            role='user',  # Set role as string for compatibility with PostgreSQL
         )
+        
+        logger.info("User object created, adding to DB...")
         
         self.db.add(user)
         await self.db.commit()
         await self.db.refresh(user)
         
-        logger.info(f"User registered: {user.username}")
+        logger.info(f"User registered successfully: {user.username}")
         return user
-    
+        
     async def login(
         self, username: str, password: str, request: Request
     ) -> Tuple[str, str, int]:

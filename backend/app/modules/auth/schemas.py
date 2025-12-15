@@ -16,7 +16,7 @@ class UserBase(BaseModel):
 
 class UserCreate(UserBase):
     """Схема для создания пользователя"""
-    password: str = Field(..., min_length=8, max_length=100)
+    password: str = Field(..., min_length=8, max_length=72)  # ← ИСПРАВЛЕНО
     
     @field_validator('password')
     @classmethod
@@ -35,7 +35,7 @@ class UserUpdate(BaseModel):
     """Схема для обновления пользователя"""
     full_name: Optional[str] = None
     phone: Optional[str] = None
-    password: Optional[str] = Field(None, min_length=8, max_length=100)
+    password: Optional[str] = Field(None, min_length=8, max_length=72)  # ← ИСПРАВЛЕНО
 
 
 class UserResponse(UserBase):
@@ -87,7 +87,7 @@ class AccessTokenResponse(BaseModel):
 class ChangePasswordRequest(BaseModel):
     """Схема для смены пароля"""
     old_password: str
-    new_password: str = Field(..., min_length=8, max_length=100)
+    new_password: str = Field(..., min_length=8, max_length=72)  # ← ИСПРАВЛЕНО
     
     @field_validator('new_password')
     @classmethod

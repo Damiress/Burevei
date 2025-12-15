@@ -9,8 +9,9 @@ from app.core.database import init_db, close_db
 from app.core.logging import logger
 from app.core.exceptions import BaseAPIException
 from app.modules.auth.api import router as auth_router
-
-
+from app.modules.telegram_accounts.api import router as telegram_router
+from app.modules.profiles.api import router as profiles_router  
+from app.modules.settings.api import router as settings_router  
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Lifecycle events"""
@@ -94,6 +95,11 @@ async def general_exception_handler(request: Request, exc: Exception):
 # Include routers
 app.include_router(auth_router, prefix="/api/v1")
 
+# Include routers
+app.include_router(auth_router, prefix="/api/v1")
+app.include_router(telegram_router, prefix="/api/v1")  
+app.include_router(profiles_router, prefix="/api/v1")  # ← ДОБАВЬ
+app.include_router(settings_router, prefix="/api/v1")  # ← ДОБАВЬ
 
 # Health check
 @app.get("/health", tags=["Health"])
