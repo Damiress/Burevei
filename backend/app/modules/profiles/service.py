@@ -18,6 +18,9 @@ from app.modules.auth.models import User
 from app.core.config import settings
 from app.core.security import encrypt_data, decrypt_data
 from app.core.exceptions import NotFoundError, ForbiddenError
+from sqlalchemy.orm import selectinload
+from datetime import datetime
+from app.core.exceptions import ValidationError
 
 
 # --- Geo helpers -------------------------------------------------------------
@@ -583,3 +586,196 @@ class BrowserProfileService:
             raise ForbiddenError("Access denied")
 
         return profile
+    # Добавь эти методы в класс BrowserProfileService
+
+    async def sync_profile_status(self, profile_id: int, user_id: int) -> BrowserProfile:
+        """
+        Синхронизировать статус профиля с Octo Browser
+        
+        Проверяет реальный статус в Octo и обновляет БД если нужно
+        """
+        # Получаем профиль из БД
+        profile = await self.get_profile_by_id(profile_id, user_id)
+        
+        if not profile.external_id:
+            logger.warning(f"Profile {profile_id} has no external_id, cannot sync")
+            return profile
+        
+        # Получаем статус из Octo
+        octo_client = OctoBrowserClient(settings.OCTO_BROWSER_API_TOKEN)
+        octo_status = await octo_client.get_profile_status(profile.external_id)
+        
+        if octo_status is None:
+            logger.error(f"Failed to get status for profile {profile_id}")
+            return profile
+        
+        # Маппинг статусов Octo -> наш ProfileStatus
+        status_map = {
+            "active": ProfileStatus.ACTIVE,
+            "running": ProfileStatus.ACTIVE,  # запущен = активен (не сохраняем в БД)
+            "deleted": ProfileStatus.ERROR,    # удален в Octo = ошибка
+        }
+        
+        new_status = status_map.get(octo_status, ProfileStatus.ACTIVE)
+        
+        # Обновляем статус в БД только если изменился
+        if profile.status != new_status and octo_status == "deleted":
+            profile.status = new_status
+            profile.notes = f"Deleted from Octo Browser at {datetime.utcnow().isoformat()}"
+            await self.db.commit()
+            await self.db.refresh(profile)
+            logger.info(f"Profile {profile_id} status synced: {new_status}")
+        
+        # Возвращаем профиль с актуальным runtime статусом
+        # (не сохраняем "running" в БД, но возвращаем в API)
+        profile._runtime_status = octo_status  # временный атрибут
+        
+        return profile
+
+
+    async def get_profile_with_details(self, profile_id: int, user_id: int) -> dict:
+        """
+        Получить профиль с полной детальной информацией
+        
+        Включает:
+        - Данные профиля
+        - Прокси (расшифрованный)
+        - Fingerprint
+        - Актуальный статус из Octo
+        """
+        # Синхронизируем статус
+        profile = await self.sync_profile_status(profile_id, user_id)
+        
+        # Получаем связанные данные
+        stmt = select(BrowserProfile).where(
+            BrowserProfile.id == profile_id
+        ).options(
+            selectinload(BrowserProfile.proxy),
+            selectinload(BrowserProfile.fingerprint)
+        )
+        result = await self.db.execute(stmt)
+        profile_with_relations = result.scalar_one_or_none()
+        
+        if not profile_with_relations:
+            raise NotFoundError("Profile not found")
+        
+        # Формируем детальный ответ
+        details = {
+            "id": profile.id,
+            "name": profile.name,
+            "browser_type": profile.browser_type.value,
+            "external_id": profile.external_id,
+            "status": getattr(profile, '_runtime_status', profile.status.value),
+            "profile_username": profile.profile_username,
+            "city": profile.city,
+            "city_sequence_number": profile.city_sequence_number,
+            "special_mark": profile.special_mark,
+            "notes": profile.notes,
+            "tags": profile.tags,
+            "last_used_at": profile.last_used_at.isoformat() if profile.last_used_at else None,
+            "total_usage_time": profile.total_usage_time,
+            "launch_count": profile.launch_count,
+            "created_at": profile.created_at.isoformat(),
+            "updated_at": profile.updated_at.isoformat(),
+        }
+        
+        # Добавляем прокси
+        if profile_with_relations.proxy:
+            proxy = profile_with_relations.proxy
+            details["proxy"] = {
+                "id": proxy.id,
+                "type": proxy.proxy_type.value,
+                "host": proxy.host,
+                "port": proxy.port,
+                "username": proxy.username,
+                "country": proxy.country,
+                "city": proxy.city,
+                "provider": proxy.provider,
+                "status": proxy.status.value,
+                "response_time_ms": proxy.response_time_ms,
+            }
+        else:
+            details["proxy"] = None
+        
+        # Добавляем fingerprint (краткую версию)
+        if profile_with_relations.fingerprint:
+            fp = profile_with_relations.fingerprint
+            details["fingerprint"] = {
+                "id": fp.id,
+                "screen": f"{fp.screen_width}x{fp.screen_height}",
+                "timezone": fp.timezone,
+                "languages": fp.languages,
+                "user_agent": fp.user_agent[:80] + "..." if len(fp.user_agent) > 80 else fp.user_agent,
+                "platform": fp.platform,
+            }
+        else:
+            details["fingerprint"] = None
+        
+        return details
+
+
+    async def start_profile(self, profile_id: int, user_id: int) -> dict:
+        """Запустить профиль в Octo Browser"""
+        profile = await self.get_profile_by_id(profile_id, user_id)
+        
+        if not profile.external_id:
+            raise ValidationError("Profile has no external_id")
+        
+        if profile.status != ProfileStatus.ACTIVE:
+            raise ValidationError(f"Cannot start profile with status: {profile.status}")
+        
+        octo_client = OctoBrowserClient(settings.OCTO_BROWSER_API_TOKEN)
+        result = await octo_client.start_profile(profile.external_id)
+        
+        if result["success"]:
+            # Обновляем статистику
+            profile.launch_count += 1
+            profile.last_used_at = datetime.utcnow()
+            await self.db.commit()
+            
+            logger.info(f"Profile {profile_id} started successfully")
+        
+        return result
+
+
+    async def stop_profile(self, profile_id: int, user_id: int) -> bool:
+        """Остановить профиль в Octo Browser"""
+        profile = await self.get_profile_by_id(profile_id, user_id)
+        
+        if not profile.external_id:
+            raise ValidationError("Profile has no external_id")
+        
+        octo_client = OctoBrowserClient(settings.OCTO_BROWSER_API_TOKEN)
+        success = await octo_client.stop_profile(profile.external_id)
+        
+        if success:
+            logger.info(f"Profile {profile_id} stopped successfully")
+        
+        return success
+
+
+    async def delete_profile(self, profile_id: int, user_id: int) -> bool:
+        """
+        Удалить профиль
+        
+        1. Удаляет из Octo Browser
+        2. Удаляет из БД
+        """
+        profile = await self.get_profile_by_id(profile_id, user_id)
+        
+        # Удаляем из Octo если есть external_id
+        if profile.external_id:
+            octo_client = OctoBrowserClient(settings.OCTO_BROWSER_API_TOKEN)
+            await octo_client.delete_profile(profile.external_id)
+            logger.info(f"Profile {profile.external_id} deleted from Octo")
+        
+        # Удаляем из БД
+        await self.db.delete(profile)
+        await self.db.commit()
+        
+        logger.info(f"Profile {profile_id} deleted from database")
+        
+        return True
+
+
+# Не забудь добавить импорты в начало файла:

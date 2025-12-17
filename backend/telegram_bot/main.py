@@ -1,15 +1,14 @@
 import asyncio
-import os
-import sys
-from pathlib import Path
+import httpx
 import json
-from typing import Any, Dict, Optional, Tuple
-
-# Добавляем backend в PYTHONPATH
-backend_path = Path(__file__).parent.parent
-sys.path.insert(0, str(backend_path))
+import sys
+import os
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from typing import Any, Dict, Optional, Tuple
+from app.core.config import settings
+from loguru import logger
+from pathlib import Path
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -19,11 +18,10 @@ from telegram.ext import (
     MessageHandler,
     filters,
 )
-from loguru import logger
-import httpx
 
-from app.core.config import settings
-
+# Добавляем backend в PYTHONPATH
+backend_path = Path(__file__).parent.parent
+sys.path.insert(0, str(backend_path))
 # ==================== КОНСТАНТЫ ====================
 
 API_BASE_URL = os.getenv("API_BASE_URL", "http://localhost:8000/api/v1")
@@ -351,7 +349,7 @@ async def show_my_profiles(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.message.reply_text("❌ Сначала войдите: /start → Войти")
         return
 
-    success, data = await api_request("GET", "/profiles", token=token)
+    success, data = await api_request("GET", "/profiles/", token=token)
 
     if not success:
         await query.message.reply_text(f"❌ Ошибка получения профилей:\n{_pretty_error(data)}")
@@ -362,20 +360,371 @@ async def show_my_profiles(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if not data:
-        await query.message.reply_text("📋 У вас пока нет профилей")
+        keyboard = [[InlineKeyboardButton("➕ Создать профиль", callback_data="create_profile")]]
+        reply_markup = InlineKeyboardMarkup(keyboard)
+        await query.message.reply_text(
+            "📋 <b>У вас пока нет профилей</b>\n\n"
+            "Создайте первый профиль для начала работы!",
+            parse_mode="HTML",
+            reply_markup=reply_markup
+        )
         return
 
-    text = "📋 <b>Ваши профили:</b>\n\n"
-    for profile in data[:10]:
-        name = profile.get("name")
-        status = profile.get("status")
-        external_id = profile.get("external_id")
+    # Сохраняем список профилей для пагинации
+    context.user_data["profiles_list"] = data
+    
+    # Показываем первую страницу (5 профилей)
+    await show_profiles_page(query.message, context, page=0)
 
-        text += f"• <b>{name}</b>\n"
-        text += f"  Статус: <code>{status}</code>\n"
-        text += f"  Octo UUID: <code>{external_id}</code>\n\n"
 
-    await query.message.reply_html(text)
+async def show_profiles_page(message, context: ContextTypes.DEFAULT_TYPE, page: int = 0):
+    """Показать страницу со списком профилей"""
+    profiles = context.user_data.get("profiles_list", [])
+    
+    if not profiles:
+        return
+    
+    # Пагинация: по 5 профилей на страницу
+    page_size = 5
+    total_pages = (len(profiles) + page_size - 1) // page_size
+    page = max(0, min(page, total_pages - 1))
+    
+    start_idx = page * page_size
+    end_idx = start_idx + page_size
+    page_profiles = profiles[start_idx:end_idx]
+    
+    text = f"📋 <b>Ваши профили</b> (стр. {page + 1}/{total_pages})\n\n"
+    
+    keyboard = []
+    
+    for profile in page_profiles:
+        name = profile.get("name", "Unknown")
+        status = profile.get("status", "unknown")
+        profile_id = profile.get("id")
+        
+        # Эмодзи для статуса
+        status_emoji = {
+            "active": "✅",
+            "creating": "🔄",
+            "paused": "⏸",
+            "banned": "🚫",
+            "error": "❌",
+            "running": "🟢"
+        }.get(status, "❓")
+        
+        # Кнопка для каждого профиля
+        button_text = f"{status_emoji} {name}"
+        keyboard.append([InlineKeyboardButton(button_text, callback_data=f"profile_{profile_id}")])
+    
+    # Кнопки навигации
+    nav_buttons = []
+    if page > 0:
+        nav_buttons.append(InlineKeyboardButton("◀️ Назад", callback_data=f"profiles_page_{page-1}"))
+    if page < total_pages - 1:
+        nav_buttons.append(InlineKeyboardButton("Вперёд ▶️", callback_data=f"profiles_page_{page+1}"))
+    
+    if nav_buttons:
+        keyboard.append(nav_buttons)
+    
+    # Кнопки действий
+    keyboard.append([
+        InlineKeyboardButton("➕ Создать", callback_data="create_profile"),
+        InlineKeyboardButton("🔄 Обновить", callback_data="my_profiles")
+    ])
+    keyboard.append([InlineKeyboardButton("◀️ Главное меню", callback_data="main_menu")])
+    
+    reply_markup = InlineKeyboardMarkup(keyboard)
+    
+    text += f"\n<i>Всего профилей: {len(profiles)}</i>"
+    
+    await message.edit_text(text, parse_mode="HTML", reply_markup=reply_markup)
+
+
+async def show_profiles_page_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Обработчик перелистывания страниц"""
+    query = update.callback_query
+    await query.answer()
+    
+    # Извлекаем номер страницы из callback_data
+    page = int(query.data.split("_")[-1])
+    
+    await show_profiles_page(query.message, context, page)
+
+
+# === ДЕТАЛЬНЫЙ ПРОСМОТР ПРОФИЛЯ ===
+
+async def show_profile_details(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Показать детальную информацию о профиле"""
+    query = update.callback_query
+    await query.answer()
+    
+    # Извлекаем profile_id из callback_data (формат: "profile_123")
+    profile_id = int(query.data.split("_")[-1])
+    
+    token = context.user_data.get("access_token")
+    if not token:
+        await query.message.reply_text("❌ Сессия истекла. Войдите заново: /start")
+        return
+    
+    # Показываем индикатор загрузки
+    await query.message.edit_text("⏳ Загружаю информацию о профиле...")
+    
+    # Синхронизируем статус с Octo
+    sync_success, sync_data = await api_request(
+        "POST", f"/profiles/{profile_id}/sync-status", token=token
+    )
+    
+    # Получаем детальную информацию
+    success, data = await api_request("GET", f"/profiles/{profile_id}/details", token=token)
+    
+    if not success:
+        await query.message.edit_text(f"❌ Ошибка:\n{_pretty_error(data)}")
+        return
+    
+    # Формируем сообщение
+    name = data.get("name", "Unknown")
+    status = data.get("status", "unknown")
+    browser = data.get("browser_type", "octo")
+    external_id = data.get("external_id", "N/A")
+    
+    # Эмодзи для статуса
+    status_emoji = {
+        "active": "✅",
+        "running": "🟢",
+        "creating": "🔄",
+        "paused": "⏸",
+        "banned": "🚫",
+        "error": "❌",
+        "deleted": "🗑"
+    }.get(status, "❓")
+    
+    text = f"🌐 <b>{name}</b>\n\n"
+    text += f"📊 <b>Статус:</b> {status_emoji} {status.upper()}\n"
+    text += f"🖥 <b>Браузер:</b> {browser.upper()}\n"
+    text += f"🔑 <b>UUID:</b> <code>{external_id}</code>\n\n"
+    
+    # Нейминг компоненты
+    text += f"👤 <b>Username:</b> {data.get('profile_username')}\n"
+    text += f"🏙 <b>Город:</b> {data.get('city')}\n"
+    text += f"🔢 <b>Номер:</b> {data.get('city_sequence_number')}\n"
+    if data.get("special_mark"):
+        text += f"🏷 <b>Пометка:</b> {data.get('special_mark')}\n"
+    
+    # Прокси
+    proxy = data.get("proxy")
+    if proxy:
+        text += f"\n🔌 <b>Прокси:</b>\n"
+        text += f"   • {proxy['type'].upper()} {proxy['host']}:{proxy['port']}\n"
+        if proxy.get("country"):
+            text += f"   • 🌍 {proxy['country']}"
+            if proxy.get("city"):
+                text += f" / {proxy['city']}"
+            text += "\n"
+        if proxy.get("provider"):
+            text += f"   • 📦 {proxy['provider']}\n"
+        text += f"   • 📊 {proxy['status']}\n"
+    
+    # Fingerprint (кратко)
+    fp = data.get("fingerprint")
+    if fp:
+        text += f"\n🎭 <b>Fingerprint:</b>\n"
+        text += f"   • 📺 {fp['screen']}\n"
+        text += f"   • 🌍 {fp['timezone']}\n"
+        text += f"   • 🗣 {fp['languages']}\n"
+    
+    # Статистика
+    text += f"\n📈 <b>Статистика:</b>\n"
+    text += f"   • Запусков: {data.get('launch_count', 0)}\n"
+    
+    last_used = data.get("last_used_at")
+    if last_used:
+        text += f"   • Последнее использование: {last_used[:10]}\n"
+    
+    if data.get("notes"):
+        text += f"\n📝 <b>Заметки:</b> {data['notes'][:100]}\n"
+    
+    # Кнопки действий
+    keyboard = []
+    
+    # Действия зависят от статуса
+    if status == "running":
+        keyboard.append([InlineKeyboardButton("⏹ Остановить", callback_data=f"stop_{profile_id}")])
+    elif status == "active":
+        keyboard.append([InlineKeyboardButton("▶️ Запустить", callback_data=f"start_{profile_id}")])
+    
+    if status not in ("deleted", "error"):
+        keyboard.append([
+            InlineKeyboardButton("🔄 Обновить", callback_data=f"profile_{profile_id}"),
+            InlineKeyboardButton("🗑 Удалить", callback_data=f"delete_{profile_id}")
+        ])
+    
+    keyboard.append([InlineKeyboardButton("◀️ К списку", callback_data="my_profiles")])
+    
+    reply_markup = InlineKeyboardMarkup(keyboard)
+    
+    await query.message.edit_text(text, parse_mode="HTML", reply_markup=reply_markup)
+
+
+# === УПРАВЛЕНИЕ ПРОФИЛЕМ ===
+
+async def start_profile(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Запустить профиль"""
+    query = update.callback_query
+    await query.answer()
+    
+    profile_id = int(query.data.split("_")[-1])
+    token = context.user_data.get("access_token")
+    
+    await query.message.edit_text(f"⏳ Запускаю профиль...")
+    
+    success, data = await api_request("POST", f"/profiles/{profile_id}/start", token=token)
+    
+    if success:
+        ws = data.get("ws_endpoint", "N/A")
+        port = data.get("debug_port", "N/A")
+        
+        await query.message.edit_text(
+            f"✅ <b>Профиль запущен!</b>\n\n"
+            f"🔗 <b>WebSocket:</b>\n<code>{ws}</code>\n\n"
+            f"🔌 <b>Debug Port:</b> <code>{port}</code>\n\n"
+            f"<i>Профиль открылся в Octo Browser</i>",
+            parse_mode="HTML"
+        )
+        
+        # Через 3 секунды показываем детали профиля
+        await asyncio.sleep(3)
+        context.bot_data["temp_callback"] = f"profile_{profile_id}"
+        await show_profile_details(update, context)
+    else:
+        await query.message.edit_text(
+            f"❌ <b>Ошибка запуска</b>\n\n{_pretty_error(data)}",
+            parse_mode="HTML"
+        )
+
+
+async def stop_profile(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Остановить профиль"""
+    query = update.callback_query
+    await query.answer()
+    
+    profile_id = int(query.data.split("_")[-1])
+    token = context.user_data.get("access_token")
+    
+    await query.message.edit_text(f"⏳ Останавливаю профиль...")
+    
+    success, data = await api_request("POST", f"/profiles/{profile_id}/stop", token=token)
+    
+    if success:
+        await query.message.edit_text(
+            f"✅ <b>Профиль остановлен</b>\n\n"
+            f"Браузер закрыт.",
+            parse_mode="HTML"
+        )
+        
+        await asyncio.sleep(2)
+        # Возвращаемся к деталям профиля
+        context.bot_data["temp_callback"] = f"profile_{profile_id}"
+        await show_profile_details(update, context)
+    else:
+        await query.message.edit_text(
+            f"❌ <b>Ошибка остановки</b>\n\n{_pretty_error(data)}",
+            parse_mode="HTML"
+        )
+
+
+async def delete_profile_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Подтверждение удаления профиля"""
+    query = update.callback_query
+    await query.answer()
+    
+    profile_id = int(query.data.split("_")[-1])
+    
+    # Получаем название профиля из списка
+    profiles = context.user_data.get("profiles_list", [])
+    profile_name = "профиль"
+    for p in profiles:
+        if p.get("id") == profile_id:
+            profile_name = p.get("name", "профиль")
+            break
+    
+    keyboard = [
+        [
+            InlineKeyboardButton("✅ Да, удалить", callback_data=f"delete_confirmed_{profile_id}"),
+            InlineKeyboardButton("❌ Отмена", callback_data=f"profile_{profile_id}")
+        ]
+    ]
+    reply_markup = InlineKeyboardMarkup(keyboard)
+    
+    await query.message.edit_text(
+        f"⚠️ <b>Подтверждение удаления</b>\n\n"
+        f"Вы действительно хотите удалить профиль:\n"
+        f"<code>{profile_name}</code>?\n\n"
+        f"<b>Это действие необратимо!</b>\n"
+        f"Профиль будет удален из Octo Browser и базы данных.",
+        parse_mode="HTML",
+        reply_markup=reply_markup
+    )
+
+
+async def delete_profile_confirmed(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Удалить профиль (подтверждено)"""
+    query = update.callback_query
+    await query.answer()
+    
+    profile_id = int(query.data.split("_")[-1])
+    token = context.user_data.get("access_token")
+    
+    await query.message.edit_text(f"⏳ Удаляю профиль...")
+    
+    success, data = await api_request("DELETE", f"/profiles/{profile_id}", token=token)
+    
+    if success:
+        await query.message.edit_text(
+            f"✅ <b>Профиль удален</b>\n\n"
+            f"Профиль удален из Octo Browser и базы данных.",
+            parse_mode="HTML"
+        )
+        
+        # Обновляем список профилей
+        context.user_data.pop("profiles_list", None)
+        
+        await asyncio.sleep(2)
+        # Возвращаемся к списку
+        await show_my_profiles(update, context)
+    else:
+        await query.message.edit_text(
+            f"❌ <b>Ошибка удаления</b>\n\n{_pretty_error(data)}",
+            parse_mode="HTML"
+        )
+
+
+
+async def show_main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Главное меню после авторизации"""
+    query = update.callback_query
+    await query.answer()
+    
+    username = context.user_data.get("username", "User")
+    role = context.user_data.get("role", "user")
+    
+    keyboard = [
+        [InlineKeyboardButton("🌐 Создать профиль", callback_data="create_profile")],
+        [InlineKeyboardButton("📋 Мои профили", callback_data="my_profiles")],
+        [InlineKeyboardButton("⚙️ Настройки", callback_data="settings")],
+    ]
+    
+    if role in ("owner", "super_admin", "admin", "head"):
+        keyboard.append([InlineKeyboardButton("👥 Управление", callback_data="management")])
+    
+    reply_markup = InlineKeyboardMarkup(keyboard)
+    
+    await query.message.reply_html(
+        f"👤 <b>{username}</b>\n"
+        f"🎭 Роль: <code>{role}</code>\n\n"
+        f"Выберите действие:",
+        reply_markup=reply_markup
+    )
+
 
 # ==================== MAIN ====================
 
@@ -416,6 +765,16 @@ def main():
     application.add_handler(CallbackQueryHandler(cmd_help, pattern="^help$"))
 
     application.run_polling(allowed_updates=Update.ALL_TYPES)
-
+    application.add_handler(CallbackQueryHandler(show_main_menu, pattern="^main_menu$"))
+    
+        # Обработчики профилей
+    application.add_handler(CallbackQueryHandler(show_profiles_page_callback, pattern="^profiles_page_\d+$"))
+    application.add_handler(CallbackQueryHandler(show_profile_details, pattern="^profile_\d+$"))
+    
+    # Управление профилями
+    application.add_handler(CallbackQueryHandler(start_profile, pattern="^start_\d+$"))
+    application.add_handler(CallbackQueryHandler(stop_profile, pattern="^stop_\d+$"))
+    application.add_handler(CallbackQueryHandler(delete_profile_confirm, pattern="^delete_\d+$"))
+    application.add_handler(CallbackQueryHandler(delete_profile_confirmed, pattern="^delete_confirmed_\d+$"))
 if __name__ == "__main__":
     main()
